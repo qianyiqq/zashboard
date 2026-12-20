@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
 
@@ -51,6 +51,12 @@ jobs:
       - name: Create Android project
         run: |
           mkdir -p app/src/main/java/com/example/zashboard app/src/main/assets/www
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          android.enableJetifier=true
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          EOF
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -190,11 +196,8 @@ jobs:
 
               server = LocalServer(8090, wwwDir).also { it.start() }
 
-              // 本机 Clash / Mihomo API
               val backendHost = "127.0.0.1"
               val backendPort = "9090"
-
-              // 如果你的 API 设置了 secret，填在这里；没有就留空
               val secret = ""
 
               val url = buildString {
@@ -271,7 +274,6 @@ jobs:
             return 1
           }
 
-          # 先尝试官方源，失败则切换镜像
           if ! download_with_retry "$URL" dist.zip; then
             echo "官方源下载失败，尝试使用镜像: $MIRROR_URL"
             download_with_retry "$MIRROR_URL" dist.zip
