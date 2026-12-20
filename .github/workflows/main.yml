@@ -10,9 +10,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -20,7 +20,6 @@ jobs:
       - name: Setup Android SDK
         run: |
           set -e
-          # GitHub ubuntu-latest 预装 SDK，直接定位并导出
           SDK_DIR=""
           for d in "$ANDROID_HOME" "$ANDROID_SDK_ROOT" /usr/local/lib/android/sdk /opt/android-sdk; do
             if [ -n "$d" ] && [ -d "$d" ]; then SDK_DIR="$d"; break; fi
@@ -44,31 +43,255 @@ jobs:
           yes | "$SDKMANAGER" --licenses || true
           "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-      - uses: gradle/actions/setup-gradle@v3
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+          cache-disabled: true
 
       - name: Create Android project
         run: |
-          # …（与上一版完全一致，此处略去重复的 cat 块，复制上一版中间那段即可）…
-          echo "create project done"
+          mkdir -p app/src/main/java/com/example/zashboard app/src/main/assets/www
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+            repositories {
+              google()
+              mavenCentral()
+              gradlePluginPortal()
+            }
+          }
+          dependencyResolutionManagement {
+            repositories {
+              google()
+              mavenCentral()
+            }
+          }
+          rootProject.name = "Zashboard"
+          include(":app")
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.5.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application'
+            id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+            namespace 'com.example.zashboard'
+            compileSdk 34
+
+            defaultConfig {
+              applicationId "com.example.zashboard"
+              minSdk 24
+              targetSdk 34
+              versionCode 1
+              versionName "3.30.0"
+            }
+
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+
+            kotlinOptions {
+              jvmTarget = '17'
+            }
+          }
+
+          dependencies {
+            implementation 'androidx.appcompat:appcompat:1.7.0'
+            implementation 'org.nanohttpd:nanohttpd:2.3.1'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
+
+            <application
+              android:label="Zashboard"
+              android:usesCleartextTraffic="true"
+              android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+
+              <activity
+                android:name=".MainActivity"
+                android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/zashboard/MainActivity.kt <<'EOF'
+          package com.example.zashboard
+
+          import android.os.Bundle
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.appcompat.app.AppCompatActivity
+          import fi.iki.elonen.NanoHTTPD
+          import java.io.File
+          import java.io.FileInputStream
+
+          class LocalServer(port: Int, private val root: File) : NanoHTTPD(port) {
+            override fun serve(session: IHTTPSession): Response {
+              val uri = session.uri.trimStart('/').ifEmpty { "index.html" }
+              val file = File(root, uri)
+
+              if (!file.exists() || !file.isFile) {
+                return newFixedLengthResponse(
+                  Response.Status.NOT_FOUND,
+                  "text/plain",
+                  "404 Not Found"
+                )
+              }
+
+              val mime = when {
+                uri.endsWith(".html") -> "text/html; charset=utf-8"
+                uri.endsWith(".js") -> "application/javascript; charset=utf-8"
+                uri.endsWith(".css") -> "text/css; charset=utf-8"
+                uri.endsWith(".json") -> "application/json; charset=utf-8"
+                uri.endsWith(".png") -> "image/png"
+                uri.endsWith(".jpg") || uri.endsWith(".jpeg") -> "image/jpeg"
+                uri.endsWith(".svg") -> "image/svg+xml"
+                uri.endsWith(".ico") -> "image/x-icon"
+                uri.endsWith(".woff2") -> "font/woff2"
+                uri.endsWith(".woff") -> "font/woff"
+                uri.endsWith(".ttf") -> "font/ttf"
+                else -> "application/octet-stream"
+              }
+
+              return newChunkedResponse(
+                Response.Status.OK,
+                mime,
+                FileInputStream(file)
+              )
+            }
+          }
+
+          class MainActivity : AppCompatActivity() {
+            private var server: LocalServer? = null
+
+            override fun onCreate(savedInstanceState: Bundle?) {
+              super.onCreate(savedInstanceState)
+
+              val wwwDir = File(filesDir, "www").apply { mkdirs() }
+              copyAssets("www", wwwDir)
+
+              server = LocalServer(8090, wwwDir).also { it.start() }
+
+              // 本机 Clash / Mihomo API
+              val backendHost = "127.0.0.1"
+              val backendPort = "9090"
+
+              // 如果你的 API 设置了 secret，填在这里；没有就留空
+              val secret = ""
+
+              val url = buildString {
+                append("http://127.0.0.1:8090/index.html")
+                append("?hostname=$backendHost")
+                append("&port=$backendPort")
+                if (secret.isNotEmpty()) {
+                  append("&secret=$secret")
+                }
+              }
+
+              val webView = WebView(this).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                webViewClient = WebViewClient()
+              }
+
+              setContentView(webView)
+              webView.loadUrl(url)
+            }
+
+            private fun copyAssets(path: String, dest: File) {
+              val list = assets.list(path)
+
+              if (list.isNullOrEmpty()) {
+                assets.open(path).use { input ->
+                  dest.outputStream().use { output ->
+                    input.copyTo(output)
+                  }
+                }
+              } else {
+                dest.mkdirs()
+                for (item in list) {
+                  copyAssets("$path/$item", File(dest, item))
+                }
+              }
+            }
+
+            override fun onDestroy() {
+              server?.stop()
+              super.onDestroy()
+            }
+          }
+          EOF
 
       - name: Download zashboard v3.30.0 dist.zip
         run: |
           set -e
-          curl -fL -o dist.zip \
-            "https://github.com/Zephyruso/zashboard/releases/download/v3.30.0/dist.zip"
-          rm -rf tmp && mkdir tmp
+          URL="https://github.com/Zephyruso/zashboard/releases/download/v3.30.0/dist.zip"
+          MIRROR_URL="https://ghproxy.net/${URL}"
+
+          download_with_retry() {
+            local url="$1"
+            local output="$2"
+            local max_attempts=5
+            local attempt=1
+            while [ $attempt -le $max_attempts ]; do
+              echo "尝试下载 (第 $attempt/$max_attempts 次): $url"
+              if curl -fL --connect-timeout 30 --max-time 300 -o "$output" "$url"; then
+                if [ -s "$output" ] && unzip -t "$output" > /dev/null 2>&1; then
+                  echo "下载成功且文件完整"
+                  return 0
+                else
+                  echo "下载的文件不完整或损坏"
+                  rm -f "$output"
+                fi
+              else
+                echo "下载失败，准备重试..."
+              fi
+              attempt=$((attempt + 1))
+              sleep 10
+            done
+            echo "所有重试均失败"
+            return 1
+          }
+
+          # 先尝试官方源，失败则切换镜像
+          if ! download_with_retry "$URL" dist.zip; then
+            echo "官方源下载失败，尝试使用镜像: $MIRROR_URL"
+            download_with_retry "$MIRROR_URL" dist.zip
+          fi
+
+          rm -rf tmp
+          mkdir -p tmp
           unzip -o dist.zip -d tmp
+
           INDEX="$(find tmp -name index.html | head -n 1)"
-          [ -z "$INDEX" ] && { echo "没有 index.html"; exit 1; }
+          if [ -z "$INDEX" ]; then
+            echo "dist.zip 中没有找到 index.html"
+            exit 1
+          fi
+
           rm -rf app/src/main/assets/www/*
           cp -a "$(dirname "$INDEX")"/. app/src/main/assets/www/
 
       - name: Build APK
-        run: |
-          set -e
-          gradle assembleDebug --no-daemon --stacktrace
+        run: gradle assembleDebug --no-daemon --stacktrace
 
       - uses: actions/upload-artifact@v4
         with:
