@@ -3,25 +3,39 @@ name: Build Zashboard APK (v3.30.0)
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install SDK
+      - name: Install Android SDK packages
         run: |
-          yes | sdkmanager --licenses || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          set -e
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
 
-      - uses: gradle/actions/setup-gradle@v3
+          SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME" -name sdkmanager 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
@@ -30,8 +44,19 @@ jobs:
           mkdir -p app/src/main/java/com/example/zashboard app/src/main/assets/www
 
           cat > settings.gradle <<'EOF'
-          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          pluginManagement {
+            repositories {
+              google()
+              mavenCentral()
+              gradlePluginPortal()
+            }
+          }
+          dependencyResolutionManagement {
+            repositories {
+              google()
+              mavenCentral()
+            }
+          }
           rootProject.name = "Zashboard"
           include(":app")
           EOF
@@ -48,9 +73,11 @@ jobs:
             id 'com.android.application'
             id 'org.jetbrains.kotlin.android'
           }
+
           android {
             namespace 'com.example.zashboard'
             compileSdk 34
+
             defaultConfig {
               applicationId "com.example.zashboard"
               minSdk 24
@@ -58,7 +85,17 @@ jobs:
               versionCode 1
               versionName "3.30.0"
             }
+
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+
+            kotlinOptions {
+              jvmTarget = '17'
+            }
           }
+
           dependencies {
             implementation 'androidx.appcompat:appcompat:1.7.0'
             implementation 'org.nanohttpd:nanohttpd:2.3.1'
@@ -67,15 +104,19 @@ jobs:
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.INTERNET" />
+
             <application
               android:label="Zashboard"
               android:usesCleartextTraffic="true"
               android:theme="@style/Theme.AppCompat.Light.NoActionBar">
-              <activity android:name=".MainActivity" android:exported="true">
+
+              <activity
+                android:name=".MainActivity"
+                android:exported="true">
                 <intent-filter>
-                  <action android:name="android.intent.action.MAIN"/>
-                  <category android:name="android.intent.category.LAUNCHER"/>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
                 </intent-filter>
               </activity>
             </application>
@@ -97,20 +138,35 @@ jobs:
             override fun serve(session: IHTTPSession): Response {
               val uri = session.uri.trimStart('/').ifEmpty { "index.html" }
               val file = File(root, uri)
-              if (!file.exists() || !file.isFile)
-                return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "404")
+
+              if (!file.exists() || !file.isFile) {
+                return newFixedLengthResponse(
+                  Response.Status.NOT_FOUND,
+                  "text/plain",
+                  "404 Not Found"
+                )
+              }
+
               val mime = when {
-                uri.endsWith(".html") -> "text/html"
-                uri.endsWith(".js") -> "application/javascript"
-                uri.endsWith(".css") -> "text/css"
+                uri.endsWith(".html") -> "text/html; charset=utf-8"
+                uri.endsWith(".js") -> "application/javascript; charset=utf-8"
+                uri.endsWith(".css") -> "text/css; charset=utf-8"
+                uri.endsWith(".json") -> "application/json; charset=utf-8"
                 uri.endsWith(".png") -> "image/png"
+                uri.endsWith(".jpg") || uri.endsWith(".jpeg") -> "image/jpeg"
                 uri.endsWith(".svg") -> "image/svg+xml"
+                uri.endsWith(".ico") -> "image/x-icon"
                 uri.endsWith(".woff2") -> "font/woff2"
                 uri.endsWith(".woff") -> "font/woff"
                 uri.endsWith(".ttf") -> "font/ttf"
                 else -> "application/octet-stream"
               }
-              return newChunkedResponse(Response.Status.OK, mime, FileInputStream(file))
+
+              return newChunkedResponse(
+                Response.Status.OK,
+                mime,
+                FileInputStream(file)
+              )
             }
           }
 
@@ -125,15 +181,20 @@ jobs:
 
               server = LocalServer(8090, wwwDir).also { it.start() }
 
-              // 本机 Clash/Mihomo API
+              // 本机 Clash / Mihomo API
               val backendHost = "127.0.0.1"
               val backendPort = "9090"
-              // 如果你的 Clash API 设置了 secret，把它填到这里，例如 "your-secret"
+
+              // 如果你的 API 设置了 secret，填在这里；没有就留空
               val secret = ""
+
               val url = buildString {
                 append("http://127.0.0.1:8090/index.html")
-                append("?hostname=$backendHost&port=$backendPort")
-                if (secret.isNotEmpty()) append("&secret=$secret")
+                append("?hostname=$backendHost")
+                append("&port=$backendPort")
+                if (secret.isNotEmpty()) {
+                  append("&secret=$secret")
+                }
               }
 
               val webView = WebView(this).apply {
@@ -141,17 +202,25 @@ jobs:
                 settings.domStorageEnabled = true
                 webViewClient = WebViewClient()
               }
+
               setContentView(webView)
               webView.loadUrl(url)
             }
 
             private fun copyAssets(path: String, dest: File) {
               val list = assets.list(path)
+
               if (list.isNullOrEmpty()) {
-                assets.open(path).use { input -> dest.outputStream().use { input.copyTo(it) } }
+                assets.open(path).use { input ->
+                  dest.outputStream().use { output ->
+                    input.copyTo(output)
+                  }
+                }
               } else {
                 dest.mkdirs()
-                for (a in list) copyAssets("$path/$a", File(dest, a))
+                for (item in list) {
+                  copyAssets("$path/$item", File(dest, item))
+                }
               }
             }
 
@@ -165,11 +234,19 @@ jobs:
       - name: Download zashboard v3.30.0 dist.zip
         run: |
           set -e
-          curl -L -o dist.zip \
+          curl -fL -o dist.zip \
             "https://github.com/Zephyruso/zashboard/releases/download/v3.30.0/dist.zip"
+
+          rm -rf tmp
+          mkdir -p tmp
           unzip -o dist.zip -d tmp
-          INDEX=$(find tmp -name index.html | head -n1)
-          [ -z "$INDEX" ] && { echo "dist.zip 中没有 index.html"; exit 1; }
+
+          INDEX="$(find tmp -name index.html | head -n 1)"
+          if [ -z "$INDEX" ]; then
+            echo "dist.zip 中没有找到 index.html"
+            exit 1
+          fi
+
           rm -rf app/src/main/assets/www/*
           cp -a "$(dirname "$INDEX")"/. app/src/main/assets/www/
 
